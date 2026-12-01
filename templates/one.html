@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Fund Finder: which fund could give you the return you want?</title>
+  <title>Fund Finder: how do you get to the money you want?</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='one.css') }}">
   <script src="{{ url_for('static', filename='one.js') }}" defer></script>
 </head>
@@ -12,34 +12,26 @@
   <header><div class="logo">📈 <span>Fund Finder</span></div>
     <div class="chip">Historical data · Scenarios are not a promise · Not investment advice</div></header>
 
-  <h1>Which fund could give you the return you want?</h1>
-  <p class="sub">Enter the yearly profit you want and how much you invest. The answer appears right below; tap a section to see more.</p>
+  <h1>How do you get to the money you want?</h1>
+  <p class="sub">Say how much you want to have, how much you invest and for how long. The site shows which funds or mixes got there most often in history.</p>
 
   <!-- The form is sent with GET: values end up in the address bar -->
   <form class="hero" method="get" action="/">
-    <div class="row">
-      <div class="field"><label for="pct">Desired return, % per year</label>
-        <input id="pct" type="number" name="target" value="{{ form.target }}" placeholder="e.g. 12" min="0" max="{{ max_target }}"
-               step="any" inputmode="decimal" autocomplete="off" required></div>
-      <div class="field"><label for="amt">Amount, USD</label>
+    <div class="row goal-row">
+      <div class="field"><label for="goal">I want to have, USD</label>
+        <input id="goal" type="text" name="goal" value="{{ form.goal }}" inputmode="decimal" autocomplete="off" required></div>
+      <div class="field"><label for="amt">I invest now, USD</label>
         <input id="amt" type="text" name="amount" value="{{ form.amount }}" inputmode="decimal" autocomplete="off"></div>
       <div class="field"><label for="add">Add every month, USD</label>
         <input id="add" type="text" name="add" value="{{ form.add }}" inputmode="decimal" autocomplete="off"></div>
-      <button class="btn" type="submit">Find funds</button>
+      <div class="field"><label for="years">In years</label>
+        <input id="years" type="number" name="years" value="{{ form.years }}" min="1" max="{{ years_max }}" step="1" required></div>
+      <button class="btn" type="submit">Find my options</button>
     </div>
-    <p class="note" style="text-align:center;margin-top:10px">A number from 0 to {{ max_target }} % per year. Amount and monthly top-up update the forecast right away.</p>
-    <details class="more" {% if error or form.my_fund %}open{% endif %}><summary>⚙ Additional settings</summary>
-      <div class="grid4 settings">
-        <div class="field small"><label>Fund (optional)</label>
-          <select name="my_fund">
-            <option value="{{ no_fund }}" {% if form.my_fund == no_fund %}selected{% endif %}>Without a fund: show all that fit</option>
-            {% for f in funds %}<option value="{{ f }}" {% if f == form.my_fund %}selected{% endif %}>{{ f }}: {{ fund_labels[f] }}</option>{% endfor %}
-          </select></div>
-        <div class="field small"><label>From</label><input type="date" name="start" value="{{ form.start }}" min="{{ min_date }}" max="{{ max_date }}" required></div>
-        <div class="field small"><label>To</label><input type="date" name="end" value="{{ form.end }}" min="{{ min_date }}" max="{{ max_date }}" required></div>
-      </div>
-      <p class="note" style="margin-top:8px">Choose a fund to see it first, even if it gave less than you want. Period: from {{ min_date }} to today; the default is the last 3 years.</p>
-    </details>
+    <p class="note" style="text-align:center;margin-top:10px">Any amounts in USD; years from 1 to {{ years_max }}. After the first search the options update while you type.</p>
+    {# the history-check settings live in "Other funds"; they are kept here so a new search does not reset them #}
+    <input type="hidden" name="my_fund" value="{{ form.my_fund }}"><input type="hidden" name="start" value="{{ form.start }}">
+    <input type="hidden" name="end" value="{{ form.end }}">{% if check_custom %}<input type="hidden" name="target" value="{{ form.target }}">{% endif %}
   </form>
 
   {% if error %}<div class="error">{{ error }}</div>{% endif %}
@@ -50,26 +42,76 @@
     {% for w in result.save_warnings %}<div class="offline">{{ w }}</div>{% endfor %}
 
     {% set w = top.warning %}
-    {% if w %}<div class="warnbox on">⚠ <b>{{ w.pct }} a year is a very high target.</b>
-      {% if w.n == 0 %}No fund in our list gave it in this period.{% else %}Only {{ w.n }} of {{ w.total }} funds gave it in this period{% if w.risky %}, and {{ 'they are' if w.plural else 'it is' }} among the most risky in the list{% endif %}.{% endif %}
-      {% if w.best10 %}The best chance to keep {{ w.pct }} a year for 10 years is about {{ w.best10 }}.{% endif %}</div>{% endif %}
+    {% if w %}<div class="warnbox on">⚠ {% if w.pct %}<b>You need about {{ w.pct }} a year: that is a very high target.</b>{% else %}<b>No steady growth below 1000% a year reaches this goal.</b>{% endif %}
+      {% if w.n == 0 %}None of the {{ w.total }} options reached the goal in at least half of the scenarios.{% else %}{{ w.n }} of {{ w.total }} options reached it in at least half of the scenarios.{% endif %}
+      {% if w.best %}The best chance found is {{ w.best }}.{% endif %} Think about a lower goal, more years or a bigger monthly top-up.</div>{% endif %}
 
-    <!-- Summary card: the answer in a few seconds -->
-    <div class="summary" id="summary">
-      {% if top.summary %}{% set s = top.summary %}
-        <div class="best">Best match<b>{{ s.fund }}</b><span>{{ s.description }}</span></div>
-        <div class="st"><small>Return per year in the period</small><b class="pos">{{ s.cagr }}</b>
-          {% if s.real != "-" %}<small class="sub2">after inflation: {{ s.real }}</small>{% endif %}</div>
-        <div class="st"><small>Chance to keep {{ result.target }}/yr for 5 years</small><b id="sum-chance" data-asset="{{ s.fund }}">{% if s.chance5 is not none %}{{ "%.0f" % (s.chance5 * 100) }}%{% else %}-{% endif %}</b></div>
-        <div class="st"><small>Worst fall in the period</small><b class="neg">{{ s.max_drawdown }}</b></div>
-      {% else %}
-        <div class="best">Result<b>No fund gave {{ result.target }} a year</b><span>{% if result.best %}Try a lower number: the best was {{ result.best.cagr }} a year ({{ result.best.fund }}){% else %}Try a lower number{% endif %}</span></div>
-      {% endif %}
+    <!-- Your plan: money in, goal, needed % a year -->
+    {% set b = top.best %}
+    <div class="plan" id="plan">
+      <div class="pl-main"><span class="tag">Your plan</span>
+        <div class="pl-head"><span id="pl-in">{{ "{:,.0f}".format(goal.put_in) }}</span> USD in → <span id="pl-goal">{{ "{:,.0f}".format(goal.goal) }}</span> USD out</div>
+        <div class="pl-bar"><i id="pl-bar-in"></i><i id="pl-bar-grow" class="grow"></i></div>
+        <div class="pl-legend"><span><i class="dot in"></i>your money <b id="pl-in2"></b></span><span><i class="dot grow"></i>growth needed <b id="pl-grow"></b></span></div></div>
+      <div class="st"><small>You need about</small><b class="acc" id="pl-pct">-</b><span id="pl-pct-sub">a year, every year</span></div>
+      <div class="st"><small>Best chance found</small><b class="pos" id="pl-best">-</b><span id="pl-best-name"></span></div>
+      <div class="st"><small>Your goal in today's money</small><b id="pl-today">-</b><span id="pl-infl"></span></div>
     </div>
 
+    <!-- Main: the forecast for the goal -->
+    <details class="sec" id="goal-sec" open>
+      <summary><span class="ic">🔮</span><span class="t"><b>Best ways to reach <span class="v-goal">{{ "{:,.0f}".format(goal.goal) }}</span> USD in <span class="v-years">{{ goal.years }}</span> years</b>
+        <small>funds, ready mixes and the Rule Lab rule, from the best chance to the worst · {{ "{:,}".format(goal.paths) }} scenarios from real history</small></span>
+        <span class="count" id="goal-count">{{ goal.options | length }} options</span><span class="arrow">›</span></summary>
+      <div class="body" id="goal-body">
+        <div class="table-wrap"><table id="goal-table"></table></div>
+        <button type="button" class="show-all" id="goal-more" hidden></button>
+        <p class="note">Tap an option to see its scenarios. A high chance with a deep worst fall means a bumpy road: you must be able to sit through the falls.</p>
+        <div class="goal-detail">
+          <div class="gcard" id="goal-card"></div>
+          <div id="goal-chart"></div>
+        </div>
+        <p class="note">Each option is replayed {{ "{:,}".format(goal.paths) }} times from its own monthly history (blocks of {{ goal.block }} months, seed {{ goal.seed }}), with your amount and monthly top-up. Mixes go back to their shares every month. "Worst fall in history" uses month-end values since the start of the history. Not a promise.</p>
+        <p class="fc-err" id="goal-errors"></p>
+        <p style="margin-top:10px"><a class="btn2" id="csv-link" href="/download.csv?{{ query }}" download>⬇ Download the plan, the options and the fund check (CSV)</a></p>
+      </div>
+    </details>
+    <script type="application/json" id="goal-data">{{ goal | tojson }}</script>
+
+    <!-- 1. Funds -->
     {% set sel = result.selected %}
-    {% if sel %}
-    <section>
+    <details class="sec" id="funds-sec" {% if check_open %}open{% endif %}>
+      <summary><span class="ic">🎯</span><span class="t"><b>Other funds that gave {{ result.target }} a year or more</b>
+        <small>{{ result.period }} · closest to your target first · tap a fund for its full check</small></span>
+        <span class="badge">{{ result.matches | length }} found</span><span class="arrow">›</span></summary>
+      <div class="body">
+        <div class="info-box">💡 This part looks <b>back</b>: it checks which funds really grew {{ result.target }} a year in the period you choose.
+          {% if check_custom %}You typed your own number; your plan needs {{ plan_pct_text }}.{% else %}This is the % your plan needs; type your own number below if you like.{% endif %}
+          It does not change the options above.</div>
+        <form class="checkbar" method="get" action="/#funds-sec">
+          <h4>⚙ Check settings</h4>
+          <input type="hidden" name="goal" value="{{ form.goal }}"><input type="hidden" name="amount" value="{{ form.amount }}">
+          <input type="hidden" name="add" value="{{ form.add }}"><input type="hidden" name="years" value="{{ form.years }}">
+          <input type="hidden" name="check" value="1">
+          <div class="checkgrid">
+            <div class="field"><label for="chk-pct">Desired return, % a year</label>
+              <input id="chk-pct" type="number" name="target" value="{{ form.target }}" min="0" max="{{ max_target }}" step="any"
+                     inputmode="decimal" autocomplete="off" required></div>
+            <div class="field"><label for="chk-fund">Show this fund first (optional)</label>
+              <select id="chk-fund" name="my_fund">
+                <option value="{{ no_fund }}" {% if form.my_fund == no_fund %}selected{% endif %}>No fund: show all that fit</option>
+                {% for f in funds %}<option value="{{ f }}" {% if f == form.my_fund %}selected{% endif %}>{{ f }}: {{ fund_labels[f] }}</option>{% endfor %}
+              </select></div>
+            <div class="field"><label for="chk-start">History from</label><input id="chk-start" type="date" name="start" value="{{ form.start }}" min="{{ min_date }}" max="{{ max_date }}" required></div>
+            <div class="field"><label for="chk-end">To</label><input id="chk-end" type="date" name="end" value="{{ form.end }}" min="{{ min_date }}" max="{{ max_date }}" required></div>
+            <button class="btn" type="submit">Check funds</button>
+          </div>
+          <p class="note">Type any number from 0 to {{ max_target }} (% a year){% if plan_pct_text %}; your plan needs {{ plan_pct_text }}{% endif %}{% if check_custom %} · <a href="#" id="use-plan-pct" data-pct="{{ plan_pct_value }}">use my plan's %</a>{% endif %}.
+            Period: from {{ min_date }} to today; the default is the last 3 years. The options above always use all history since 2000.</p>
+          {% if check_error %}<div class="error">{{ check_error }}</div>{% endif %}
+        </form>
+        {% if sel %}
+    
       <div class="card chosen {% if sel.no_data %}{% elif sel.meets %}good{% else %}short{% endif %}" id="selected-fund">
         <span class="tag">Your selected fund</span>
         <div class="name"><a class="tk" href="#selected-detail">{{ sel.fund }}</a></div>
@@ -84,15 +126,10 @@
             {% if sel.explain %}<details class="inner"><summary>🔍 Deep analysis for {{ sel.fund }}</summary><div class="body"><ul class="note">{% for line in sel.explain %}<li>{{ line }}</li>{% endfor %}</ul></div></details>{% endif %}
           </div></details>{% endif %}
       </div>
-    </section>
+    
     {% endif %}
 
-    <!-- 1. Funds -->
-    <details class="sec" open>
-      <summary><span class="ic">🎯</span><span class="t"><b>{% if sel %}Other funds{% else %}Funds{% endif %} that gave {{ result.target }} a year or more</b>
-        <small>{{ result.period }} · closest to your target first · tap a fund for its full check</small></span>
-        <span class="badge">{{ result.matches | length }} found</span><span class="arrow">›</span></summary>
-      <div class="body">
+
         {% if result.matches %}
         <table id="matches">
           <tr><th>Fund</th><th>Return / year<br><small>CAGR</small></th><th>After inflation<br><small>real return / year</small></th><th>Swings<br><small>volatility</small></th><th>Return for risk<br><small>Sharpe</small></th><th>Fund fee<br><small>per year</small></th></tr>
@@ -111,13 +148,12 @@
         </table>
         {% else %}
           <div class="empty"><b>No {% if sel %}other {% endif %}fund in our list gave {{ result.target }} a year or more in this period ({{ result.period }}).</b>
-            Try a lower number{% if result.best %}: the best result was {{ result.best.cagr }} a year ({{ result.best.fund }}){% endif %}.</div>
+            Try a lower number in the check settings{% if result.best %}: the best result was {{ result.best.cagr }} a year ({{ result.best.fund }}){% endif %}.</div>
         {% endif %}
         {% set inf = result.inflation %}
         <p class="note" style="margin-top:10px">{% if inf.ok %}<b>After inflation:</b> US prices rose about {{ inf.rate }} a year in this period (FRED CPI, {{ inf.from }} to {{ inf.to }}), so the real growth of your money is lower than the return.
           {% else %}<b>After inflation:</b> not available right now ({{ inf.error }}).{% endif %}
           <b>Fund fee</b> (expense ratio, checked {{ fees_checked }}) is already taken out of the fund price, so all returns above are after the fee.</p>
-        <p style="margin-top:10px"><a class="btn2" id="csv-link" href="/download.csv?{{ query }}" download>⬇ Download the table and forecast (CSV)</a></p>
         {% for note in result.skipped %}<p class="note">{{ note }}</p>{% endfor %}
         {% if result.no_data %}
         <section>
@@ -127,34 +163,6 @@
         {% endif %}
       </div>
     </details>
-
-    <!-- 2. Forecast -->
-    {% if fc and fc.items %}
-    <details class="sec">
-      <summary><span class="ic">🔮</span><span class="t"><b>Forecast: your <span class="v-amt">{{ "{:,.0f}".format(fc.amount) }}</span> USD<span class="v-add">{% if fc.add > 0 %} + {{ "{:,.0f}".format(fc.add) }} USD a month{% endif %}</span> at {{ result.target }} a year</b>
-        <small>the chance to really get {{ result.target }} a year in 3, 5 and 10 years, for every fund found and the Rule Lab rule</small></span><span class="arrow">›</span></summary>
-      <div class="body" id="fc-body">
-        <div class="table-wrap"><table id="chances"></table></div>
-        <p class="note" style="margin:6px 0 14px">Tap a row to see its scenarios below.</p>
-        <div class="cards3" id="cards"></div>
-        <div id="fc-chart"></div>
-        <p class="note" style="margin-top:8px" id="fc-history"></p>
-        <p class="note">Built from each fund's real monthly history, replayed {{ "{:,}".format(fc.paths) }} times in blocks of {{ fc.block }} months
-          (seed {{ fc.seed }}). "At your %" means growing exactly that much every year with the same top-ups. Not a promise.</p>
-        <p class="fc-err" id="fc-errors"></p>
-        <div class="planner" id="planner">
-          <h4>🎯 How much to add every month?</h4>
-          <p class="note">Set a goal and the site works out the monthly top-up for the fund chosen in the table above (with your starting amount).</p>
-          <div class="row">
-            <div class="field"><label for="goal">Goal, USD</label><input id="goal" type="text" inputmode="decimal" value="{{ '{:.0f}'.format([fc.amount * 10, 10000] | max) }}" autocomplete="off"></div>
-            <div class="field"><label for="years">In years</label><input id="years" type="number" min="1" max="{{ years_max }}" step="1" value="10"></div>
-          </div>
-          <div id="plan-out" class="plan-out"></div>
-        </div>
-        <script type="application/json" id="fc-data">{{ fc | tojson }}</script>
-      </div>
-    </details>
-    {% endif %}
   {% endif %}
 
   <!-- Mix of funds -->
@@ -261,7 +269,7 @@
           {% if result %}{% for p in result.deep.general %}<li>{{ p }}</li>{% endfor %}{% else %}{% for p in deep_general %}<li>{{ p }}</li>{% endfor %}{% endif %}
           <li><b>Forecast:</b> {{ "{:,}".format(forecast.PATHS) }} futures are rebuilt from blocks of {{ forecast.BLOCK }} real months in a row (circular block bootstrap, seed {{ forecast.SEED }}).
             The chance to get your % is the share of futures that ended at least where steady growth at your % (with the same top-ups) would end.</li>
-          <li><b>How much to add:</b> for each of the {{ "{:,}".format(forecast.PATHS) }} futures the site finds the exact monthly top-up that reaches the goal; "50% chance" is the middle of these numbers, "90% chance" is enough in 9 futures out of 10.</li>
+          <li><b>Your goal:</b> "You need about X% a year" is the steady growth that turns your amount and monthly top-ups into the goal (found by halving the interval 0-1000%). For every fund, ready mix and the Rule MA10 the chance to reach the goal is the share of the futures that end at or above it; options are sorted from the best chance to the worst. The monthly top-up for a 50%, 75% or 90% chance is found exactly for each future (the money grows in a straight line with the top-up). "Other funds" checks each fund's history in your period against this % a year.</li>
           <li><b>Mix of funds:</b> daily returns of each fund; at the start of every month the mix goes back to the chosen shares. Return, volatility, Sharpe and worst fall use the same formulas as the fund list.</li>
           <li><b>Rule Lab:</b> monthly returns of SPY and cash at the 3-month Treasury rate; the position in a month is the signal of the month before, so the rule never uses future prices.</li>
         </ul>

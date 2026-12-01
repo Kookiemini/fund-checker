@@ -177,3 +177,97 @@ def parse_mix(funds_text: str, weights_text: str, allowed) -> dict:
         raise ValueError(f"The shares must add up to 100% (now {sum(weights):g}%).")
     return dict(zip(funds, weights))
 
+
+
+# ---------- Цель: "хочу получить столько-то" ----------
+# Пользователь вводит цель, первую сумму, пополнение и срок. Сайт:
+# 1) считает, сколько % в год нужно при ровном росте (required_pct);
+# 2) для каждого фонда, готовой смеси и правила MA10 прогоняет те же сценарии, что в Forecast,
+#    и считает шанс дойти до цели (goal_option).
+
+PCT_MAX = 1000.0                 # тот же предел, что в форме: 0-1000 % в год
+BAND_POINTS = 61                 # сколько точек веера отдаём на график
+
+# Готовые смеси: простые и известные сочетания из фондов сайта (доли в %).
+# Каждый месяц смесь возвращается к этим долям (как в разделе Mix funds).
+MIXES = [
+    {"id": "MIX_VTI80_AGG20", "weights": {"VTI": 80, "AGG": 20},
+     "label": "Mostly US stocks, some US bonds (growth)"},
+    {"id": "MIX_VTI60_AGG40", "weights": {"VTI": 60, "AGG": 40},
+     "label": "US stocks and US bonds: the classic 60/40"},
+    {"id": "MIX_VTI40_AGG60", "weights": {"VTI": 40, "AGG": 60},
+     "label": "More bonds than stocks (careful)"},
+    {"id": "MIX_SPY80_GLD20", "weights": {"SPY": 80, "GLD": 20},
+     "label": "500 large US companies and gold"},
+    {"id": "MIX_SPY60_TLT20_GLD20", "weights": {"SPY": 60, "TLT": 20, "GLD": 20},
+     "label": "Stocks, long government bonds and gold"},
+    {"id": "MIX_QQQ50_TLT50", "weights": {"QQQ": 50, "TLT": 50},
+     "label": "Big tech and long government bonds"},
+    {"id": "MIX_SCHD50_AGG50", "weights": {"SCHD": 50, "AGG": 50},
+     "label": "Dividend companies and US bonds (steady income)"},
+]
+
+
+def mix_name(weights: dict) -> str:
+    return " + ".join(f"{w:g}% {t}" for t, w in weights.items())
+
+
+def steady_value(amount: float, add: float, pct: float, months: int) -> float:
+    """Сколько будет денег, если они растут ровно на pct% в год и каждый месяц добавляется add."""
+    rate = (1 + pct / 100) ** (1 / 12) - 1
+    if abs(rate) < 1e-12:
+        return amount + add * months
+    grow = (1 + rate) ** months
+    return amount * grow + add * (grow - 1) / rate
+
+
+def required_pct(amount: float, add: float, goal: float, years: int):
+    """Какой % в год нужен при ровном росте, чтобы дойти до goal. 0, если хватает своих денег;
+    None, если не хватает даже 1000% в год."""
+    months = int(years) * 12
+    if steady_value(amount, add, 0.0, months) >= goal:
+        return 0.0
+    if steady_value(amount, add, PCT_MAX, months) < goal:
+        return None
+    low, high = 0.0, PCT_MAX
+    for _ in range(80):                      # деление пополам: значение растёт вместе с %
+        mid = (low + high) / 2
+        low, high = (mid, high) if steady_value(amount, add, mid, months) < goal else (low, mid)
+    return high
+
+
+def mix_monthly(returns: dict, weights: dict) -> pd.Series:
+    """Месячные доходности смеси: доли возвращаются к выбранным в начале каждого месяца,
+    поэтому доходность месяца = сумма (доля x доходность фонда). Только общие месяцы."""
+    table = pd.concat({t: returns[t] for t in weights}, axis=1, join="inner").dropna()
+    w = pd.Series({t: v / 100 for t, v in weights.items()})
+    return (table * w).sum(axis=1)
+
+
+def goal_option(returns: pd.Series, amount: float, add: float, goal: float, years: int,
+                paths: int = forecast.PATHS) -> dict:
+    """Шанс дойти до цели за years лет и веер сценариев (те же сценарии, что в Forecast)."""
+    months = int(years) * 12
+    monthly = forecast.sample_returns(returns, months, paths)
+    wealth = forecast.wealth_paths(monthly, amount, add)
+    final = wealth[:, -1]
+    put_in = amount + add * months
+    grown, adds = growth_factors(monthly)
+    need = np.maximum((goal - amount * grown) / adds, 0.0)
+    steps = np.unique(np.linspace(0, months, min(BAND_POINTS, months + 1)).round().astype(int))
+    cols = wealth[:, steps[1:] - 1]                          # шаг 0 = первая сумма, она одинакова во всех сценариях
+    pcts = np.percentile(cols, forecast.PERCENTILES, axis=0)  # один проход для всех процентилей
+    band = {str(p): [float(amount)] + [float(v) for v in row] for p, row in zip(forecast.PERCENTILES, pcts)}
+    final_p = np.percentile(final, forecast.PERCENTILES)
+    need_q = np.quantile(need, CHANCES)
+    return {
+        "chance": float((final >= goal).mean()),
+        "values": {str(p): float(v) for p, v in zip(forecast.PERCENTILES, final_p)},
+        "below_put_in": float((final < put_in).mean()),
+        "adds": {str(int(c * 100)): float(q) for c, q in zip(CHANCES, need_q)},
+        "worst_fall": rule.max_drawdown(returns),
+        "history": {"start": f"{returns.index[0]:%Y-%m}", "end": f"{returns.index[-1]:%Y-%m}", "months": len(returns)},
+        "band": band,
+        "steps": [int(s) for s in steps],
+        "put_path": [float(amount + add * s) for s in steps],
+    }

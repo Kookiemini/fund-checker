@@ -7,6 +7,7 @@
 import csv
 import io
 import math
+import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -842,11 +843,103 @@ def parse_money(text: str, low: float, high: float, what: str) -> float:
     return value
 
 
+GOAL_DEFAULT, ADD_DEFAULT, YEARS_DEFAULT = 20_000, 100, 10
+GOAL_WORKERS = 8                 # сценарии вариантов считаются параллельно (numpy отпускает GIL)
+
+
 def read_one_form() -> dict:
     form = read_pick_form()
     form["amount"] = request.args.get("amount", f"{forecast.AMOUNT_DEFAULT:,.0f}")
-    form["add"] = request.args.get("add", "0")
+    form["add"] = request.args.get("add", f"{ADD_DEFAULT}")
+    form["goal"] = request.args.get("goal", f"{GOAL_DEFAULT:,}")
+    form["years"] = request.args.get("years", f"{YEARS_DEFAULT}")
     return form
+
+
+def parse_years(text: str) -> int:
+    text = str(text).strip()
+    if not text.isdigit() or not (1 <= int(text) <= extras.YEARS_MAX):
+        raise ValueError(f"Enter the number of years from 1 to {extras.YEARS_MAX}, e.g. 10.")
+    return int(text)
+
+
+def parse_goal_form(form: dict, legacy_target: str = None):
+    """Цель, первая сумма, пополнение и срок. Возвращает (goal, amount, add, years).
+
+    Старые ссылки с ?target= (без цели) тоже работают: цель = сколько было бы при ровном росте на target% в год.
+    """
+    amount = parse_money(form["amount"], 0, forecast.AMOUNT_MAX, "amount you invest now")
+    add = parse_money(form["add"], 0, ADD_MAX, "monthly top-up")
+    years = parse_years(form["years"])
+    if legacy_target is not None and "goal" not in request.args:
+        try:
+            pct = core.parse_advertised_pct(legacy_target)
+        except ValueError:
+            raise ValueError(TARGET_ERROR.format(max=core.MAX_ADVERTISED_PCT)) from None
+        goal = round(extras.steady_value(amount, add, pct, years * 12))
+    else:
+        goal = parse_money(form["goal"], 1, extras.GOAL_MAX, "amount you want to have")
+    if amount + add <= 0:
+        raise ValueError("Enter the amount you invest now or a monthly top-up (at least one must be more than 0).")
+    return goal, amount, add, years
+
+
+def option_returns(option_id: str, cache: dict, today: date) -> pd.Series:
+    """Месячные доходности варианта: фонд, готовая смесь или правило MA10 (тот же источник, что Forecast)."""
+    mix = MIX_BY_ID.get(option_id)
+    if mix is None:
+        if option_id not in cache:
+            cache[option_id] = forecast_returns(option_id, today)[0]
+        return cache[option_id]
+    for t in mix["weights"]:
+        if t not in cache:
+            cache[t] = forecast_returns(t, today)[0]
+    return extras.mix_monthly(cache, mix["weights"])
+
+
+def goal_options(goal: float, amount: float, add: float, years: int, today: date, mark: str = None) -> dict:
+    """Все варианты (фонды, готовые смеси, правило MA10) с шансом дойти до цели, от лучшего к худшему."""
+    months = years * 12
+    pct = extras.required_pct(amount, add, goal, years)
+    labels, cache, options, errors = forecast_labels(), {}, [], []
+    ids = forecast_assets()[:-1] + [m["id"] for m in extras.MIXES] + [FORECAST_RULE]
+    series = {}
+    for oid in ids:                       # сначала данные (по очереди: общий кэш)
+        mix = MIX_BY_ID.get(oid)
+        try:
+            returns = option_returns(oid, cache, today)
+            if len(returns) < forecast.MIN_MONTHS:
+                raise data.DataError(f"too little history ({len(returns)} months)")
+            series[oid] = returns
+        except data.DataError as err:
+            errors.append(f"{extras.mix_name(mix['weights']) if mix else oid}: {err}")
+    # потом сценарии: каждый вариант со своим фиксированным seed, поэтому порядок потоков не влияет на числа
+    workers = max(1, min(GOAL_WORKERS, os.cpu_count() or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = dict(zip(series, pool.map(lambda r: extras.goal_option(r, amount, add, goal, years), series.values())))
+    for oid, res in results.items():
+        mix = MIX_BY_ID.get(oid)
+        if mix:
+            kind, name, label = "mix", extras.mix_name(mix["weights"]), mix["label"]
+            fee = sum(w / 100 * (extras.expense_ratio(t) or 0) for t, w in mix["weights"].items())
+        elif oid == FORECAST_RULE:
+            kind, name, label = "rule", f"Rule MA{rule.PARAM_MAIN} on {rule.ASSET}", \
+                f"our Rule Lab rule, after {make_evidence.fmt_cost(rule.COST_DEFAULT)} per switch"
+            fee = extras.expense_ratio(rule.ASSET)
+        else:
+            kind, name = "fund", oid
+            label = FUND_DESCRIPTIONS.get(oid) or labels.get(oid, oid).split(": ", 1)[-1]
+            fee = extras.expense_ratio(oid)
+        options.append({"id": oid, "kind": kind, "name": name, "label": label, "fee": fee,
+                        "mine": oid == mark, **res})
+    options.sort(key=lambda o: (-o["chance"], -o["values"]["50"]))
+    infl = long_inflation()
+    return {"goal": goal, "amount": amount, "add": add, "years": years, "months": months,
+            "put_in": amount + add * months, "pct": pct,
+            "steady_path": [extras.steady_value(amount, add, pct, s) for s in options[0]["steps"]] if options and pct is not None else None,
+            "options": options, "errors": errors, "inflation": infl,
+            "goal_today": None if infl is None else extras.todays_money(goal, infl["rate"], years),
+            "paths": forecast.PATHS, "block": forecast.BLOCK, "seed": forecast.SEED}
 
 
 def forecast_block(assets: list, pct: float, amount: float, add: float, today: date) -> dict:
@@ -869,32 +962,16 @@ def forecast_block(assets: list, pct: float, amount: float, add: float, today: d
             "horizons": forecast.HORIZONS, "paths": forecast.PATHS, "block": forecast.BLOCK, "seed": forecast.SEED}
 
 
-def summary_block(pick: dict, fc: dict, pct: float) -> dict:
-    """Карточка-итог и предупреждение о слишком высоком проценте."""
-    found = pick["matches"]
-    chance5 = {i["asset"]: next(r["chance_target"] for r in i["rows"] if r["years"] == FIVE_YEARS) for i in fc["items"]}
-    chance10 = {i["asset"]: next(r["chance_target"] for r in i["rows"] if r["years"] == max(forecast.HORIZONS))
-                for i in fc["items"]}
-    best = found[0] if found else None
-    summary = None
-    if best is not None:
-        summary = {"fund": best["fund"], "description": best["description"], "cagr": best["cagr"],
-                   "real": best.get("real", "-"),
-                   "chance5": chance5.get(best["fund"]), "max_drawdown": best["max_drawdown"]}
+def plan_block(pick: dict, goal: dict) -> dict:
+    """Карточка "Your plan" и предупреждение о слишком высоком нужном проценте."""
+    best = goal["options"][0] if goal["options"] else None
     warning = None
-    all_rows = pick["all_rows"]
-    if pct >= WARN_TARGET_PCT and all_rows:
-        vols = sorted(r["volatility_value"] for r in all_rows)
-        median_vol = vols[len(vols) // 2]
-        risky = found and all(r["volatility_value"] >= median_vol for r in found)
-        n = len(found)
-        best10 = max((chance10[r["fund"]] for r in found if r["fund"] in chance10), default=None)
-        warning = {
-            "pct": f"{pct:g}%", "n": n, "total": len(all_rows),
-            "risky": bool(risky), "plural": n != 1,
-            "best10": None if best10 is None else make_evidence.fmt_pct(best10, 0),
-        }
-    return {"summary": summary, "warning": warning}
+    pct = goal["pct"]
+    if pct is None or pct >= WARN_TARGET_PCT:
+        good = [o for o in goal["options"] if o["chance"] >= 0.5]
+        warning = {"pct": None if pct is None else f"{pct:.1f}%", "n": len(good), "total": len(goal["options"]),
+                   "best": None if best is None else make_evidence.fmt_pct(best["chance"], 0)}
+    return {"best": best, "warning": warning}
 
 
 def rule_lab_block():
@@ -944,32 +1021,19 @@ def api_fund():
         return f'<div class="error">{escape(str(err))}</div>', 200
 
 
-@app.route("/api/plan")
-def api_plan():
-    """Сколько докладывать в месяц, чтобы дойти до цели за N лет (для выбранной строки Forecast)."""
+@app.route("/api/goal")
+def api_goal():
+    """Пересчёт главного блока, пока пользователь печатает цель, суммы и срок."""
     try:
-        asset = request.args.get("asset", "")
-        if asset not in forecast_assets():
-            raise ValueError("Please choose a fund from the list.")
-        pct = core.parse_advertised_pct(request.args.get("target", "0"))
-        amount = parse_money(request.args.get("amount", ""), 0, forecast.AMOUNT_MAX, "amount")
-        goal = parse_money(request.args.get("goal", ""), 1, extras.GOAL_MAX, "goal")
-        years = request.args.get("years", "")
-        if not years.isdigit() or not (1 <= int(years) <= extras.YEARS_MAX):
-            raise ValueError(f"Enter the number of years from 1 to {extras.YEARS_MAX}, e.g. 10.")
-        returns, _ = forecast_returns(asset, date.today())
-        if len(returns) < forecast.MIN_MONTHS:
-            raise data.DataError(f"{asset}: too little history ({len(returns)} months).")
-        plan = extras.required_add(returns, amount, goal, int(years), pct)
-        plan["asset"] = "Rule MA10" if asset == FORECAST_RULE else asset
-        infl = long_inflation()
-        plan["goal_today"] = None if infl is None else extras.todays_money(goal, infl["rate"], int(years))
-        return jsonify(plan)
+        goal, amount, add, years = parse_goal_form(read_one_form())
+        mark = request.args.get("my_fund") or None
+        return jsonify(goal_options(goal, amount, add, years, date.today(), mark))
     except (ValueError, data.DataError) as err:
         return jsonify({"error": str(err)}), 400
 
 
 MIX_CHOICES = sorted(set(data.FUNDS) | set(BENCHMARKS))
+MIX_BY_ID = {m["id"]: m for m in extras.MIXES}
 MIX_LABELS = {c: FUND_DESCRIPTIONS.get(c) or BENCHMARK_LABELS.get(c, c).split(": ", 1)[-1] for c in MIX_CHOICES}
 
 
@@ -1003,39 +1067,44 @@ def csv_number(value, digits=2):
 
 @app.route("/download.csv")
 def download_csv():
-    """Список фондов и прогноз в файле CSV (открывается в Excel и Google Sheets)."""
+    """План, варианты (фонды, смеси, правило) и проверка фондов по истории в файле CSV."""
     form = read_one_form()
     try:
-        target_pct, my_fund, benchmark, start, end = parse_pick_form(form)
-        amount = parse_money(form["amount"], 1, forecast.AMOUNT_MAX, "amount")
-        add = parse_money(form["add"], 0, ADD_MAX, "monthly top-up")
-        pick = pick_funds(target_pct, my_fund, benchmark, start, end)
-        fc = forecast_block([r["fund"] for r in pick["all_rows"]], target_pct, amount, add, date.today())
+        g, amount, add, years = parse_goal_form(form, request.args.get("target"))
+        goal = goal_options(g, amount, add, years, date.today())
+        target_pct = min(goal["pct"] if goal["pct"] is not None else extras.PCT_MAX, extras.PCT_MAX)
+        form["target"] = f"{round(target_pct, 2):g}"
+        _, my_fund, benchmark, start, end = parse_pick_form(form)
+        pick = pick_funds(round(target_pct, 2), my_fund, benchmark, start, end)
     except (ValueError, data.DataError) as err:
         return Response(f"Error: {err}\n", status=400, mimetype="text/plain")
-    chances = {i["asset"]: {r["years"]: r for r in i["rows"]} for i in fc["items"]}
     out = io.StringIO()
     w = csv.writer(out)
     w.writerow(["Fund Finder export", f"created {date.today()}", "Historical data. Not a promise. Not investment advice."])
-    w.writerow(["Desired return, % per year", f"{target_pct:g}", "Amount, USD", f"{amount:.0f}",
-                "Add every month, USD", f"{add:.0f}", "Period", pick["period"]])
+    w.writerow(["I want to have, USD", f"{g:.0f}", "I invest now, USD", f"{amount:.0f}",
+                "Add every month, USD", f"{add:.0f}", "In years", years])
+    w.writerow(["Money put in, USD", f"{goal['put_in']:.0f}", "Needed per year at steady growth, %",
+                "more than 1000" if goal["pct"] is None else f"{goal['pct']:.2f}"])
+    w.writerow([])
+    w.writerow(["Best ways to reach the goal (scenarios from history)"])
+    w.writerow(["Option", "Type", "Description", "Chance to reach goal, %", "Middle result, USD", "Bad case 5%, USD",
+                "Good case 95%, USD", "Chance to end below money put in, %", "Monthly top-up for 90% chance, USD",
+                "Worst fall in history, %", "Fee per year, %"])
+    for o in goal["options"]:
+        w.writerow([o["name"], o["kind"], o["label"], f"{o['chance'] * 100:.0f}", f"{o['values']['50']:.0f}",
+                    f"{o['values']['5']:.0f}", f"{o['values']['95']:.0f}", f"{o['below_put_in'] * 100:.0f}",
+                    f"{o['adds']['90']:.0f}", csv_number(o["worst_fall"]), "" if o["fee"] is None else f"{o['fee']:.2f}"])
+    w.writerow([])
+    w.writerow([f"Fund history check, period {pick['period']}"])
     infl = pick["inflation"]
     w.writerow(["Inflation (CPI) per year in the period", infl["rate"] if infl["ok"] else "not available"])
-    w.writerow([])
-    head = ["Fund", "Description", "In the list", "Return per year, %", "After inflation, %", "Volatility, %",
-            "Sharpe", "Worst fall, %", "Fee per year, %"]
-    for y in forecast.HORIZONS:
-        head += [f"Chance to keep {target_pct:g}%/yr for {y} years, %", f"Typical value in {y} years, USD"]
-    w.writerow(head)
+    w.writerow(["Fund", "Description", f"Gave {form['target']}% a year or more", "Return per year, %",
+                "After inflation, %", "Volatility, %", "Sharpe", "Worst fall, %", "Fee per year, %"])
     for r in sorted(pick["all_rows"], key=lambda r: -r["cagr_value"]):
-        row = [r["fund"], r["description"], "yes" if r["meets"] else "no", csv_number(r["cagr_value"]),
-               csv_number(r.get("real_value")), csv_number(r["volatility_value"]),
-               "" if r["sharpe_value"] is None else f"{r['sharpe_value']:.2f}", csv_number(r["max_drawdown_value"]),
-               "" if r["fee"] is None else f"{r['fee']:g}"]
-        for y in forecast.HORIZONS:
-            c = chances.get(r["fund"], {}).get(y)
-            row += ["", ""] if c is None else [f"{c['chance_target'] * 100:.0f}", f"{c['values'][50]:.0f}"]
-        w.writerow(row)
+        w.writerow([r["fund"], r["description"], "yes" if r["meets"] else "no", csv_number(r["cagr_value"]),
+                    csv_number(r.get("real_value")), csv_number(r["volatility_value"]),
+                    "" if r["sharpe_value"] is None else f"{r['sharpe_value']:.2f}", csv_number(r["max_drawdown_value"]),
+                    "" if r["fee"] is None else f"{r['fee']:.2f}"])
     name = f"fund-finder-{date.today()}.csv"
     return Response("\ufeff" + out.getvalue(), mimetype="text/csv",
                     headers={"Content-Disposition": f"attachment; filename={name}"})
@@ -1043,18 +1112,33 @@ def download_csv():
 
 def one_page():
     form = read_one_form()
-    pick = fc = top = None
+    pick = fc = top = goal = None
     error = None
-    if request.args.get("target") is not None:  # считаем только после нажатия кнопки
+    check = {"check_custom": False, "check_error": None, "plan_pct_text": None, "plan_pct_value": None}
+    legacy = request.args.get("target")
+    if request.args.get("goal") is not None or legacy is not None:  # считаем только после нажатия кнопки
         try:
-            target_pct, my_fund, benchmark, start, end = parse_pick_form(form)
-            amount = parse_money(form["amount"], 1, forecast.AMOUNT_MAX, "amount")
-            add = parse_money(form["add"], 0, ADD_MAX, "monthly top-up")
-            pick = pick_funds(target_pct, my_fund, benchmark, start, end)
-            shown = ([pick["selected"]["fund"]] if pick["selected"] and not pick["selected"].get("no_data") else []) \
-                + [r["fund"] for r in pick["matches"]]
-            fc = forecast_block(shown + [FORECAST_RULE], target_pct, amount, add, date.today())
-            top = summary_block(pick, fc, target_pct)
+            g, amount, add, years = parse_goal_form(form, legacy)
+            form["goal"] = f"{g:,.0f}"
+            goal = goal_options(g, amount, add, years, date.today(), form["my_fund"] or None)
+            # "Other funds": проверка по истории. По умолчанию - нужный % из плана,
+            # но в настройках этого раздела можно ввести своё число (параметр target).
+            plan_pct = round(min(goal["pct"] if goal["pct"] is not None else extras.PCT_MAX, extras.PCT_MAX), 2)
+            check["plan_pct_value"] = f"{plan_pct:g}"
+            check["plan_pct_text"] = "more than 1000%" if goal["pct"] is None else f"{plan_pct:g}%"
+            target_pct = plan_pct
+            if legacy is not None and request.args.get("goal") is not None:
+                try:
+                    target_pct = core.parse_advertised_pct(legacy)
+                    check["check_custom"] = abs(target_pct - plan_pct) > 1e-9      # своё число, не из плана
+                except ValueError:
+                    check["check_error"] = TARGET_ERROR.format(max=core.MAX_ADVERTISED_PCT)
+            elif legacy is not None:
+                target_pct = core.parse_advertised_pct(legacy)   # старая ссылка: тот же % и в проверке
+            form["target"] = f"{round(target_pct, 2):g}"
+            _, my_fund, benchmark, start, end = parse_pick_form(form)
+            pick = pick_funds(round(target_pct, 2), my_fund, benchmark, start, end)
+            top = plan_block(pick, goal)
         except (ValueError, data.DataError) as err:
             error = str(err)
         except Exception as err:  # непредвиденная ошибка: без traceback на экране
@@ -1064,14 +1148,15 @@ def one_page():
     evidence, evidence_error = rule_lab_block()
     return render_template(
         "one.html", form=form, funds=data.FUNDS, fund_labels=FUND_DESCRIPTIONS, no_fund=NO_FUND,
-        result=pick, fc=fc, top=top, error=error, min_date=data.DOWNLOAD_START,
+        result=pick, goal=goal, top=top, error=error, min_date=data.DOWNLOAD_START,
         max_date=date.today().isoformat(), max_target=int(core.MAX_ADVERTISED_PCT),
         ev=evidence, ev_error=evidence_error, rule=rule, cost_keys=[make_evidence.cost_key(c) for c in rule.COSTS],
         costs=rule.COSTS, cost_key=make_evidence.cost_key, team_verdict=team_verdict(),
         default_cost=make_evidence.cost_key(rule.COST_DEFAULT), forecast=forecast, benchmarks=BENCHMARKS,
         benchmark_labels=BENCHMARK_LABELS, default_benchmark=data.DEFAULT_BENCHMARK, deep_general=PICK_DEEP_GENERAL,
         mix_choices=MIX_CHOICES, mix_labels=MIX_LABELS, fees=extras.EXPENSE_RATIOS, fees_checked=extras.EXPENSE_RATIOS_CHECKED,
-        years_max=extras.YEARS_MAX, query=request.query_string.decode("utf-8", "replace"))
+        years_max=extras.YEARS_MAX, query=request.query_string.decode("utf-8", "replace"),
+        check_open=bool(request.args.get("check")) or bool(check["check_error"]), **check)
 
 
 if __name__ == "__main__":

@@ -207,7 +207,7 @@ def test_same_ticker_in_both_lists_gives_clear_error_before_any_download(tmp_pat
 
 def test_date_minimum_comes_from_download_start(tmp_path, monkeypatch):
     install(monkeypatch, tmp_path, fund_returns("red_no_windows"))
-    html = appmod.app.test_client().get("/").get_data(as_text=True)
+    html = get_page()                                   # даты стоят в настройках раздела "Other funds"
     assert f'min="{data.DOWNLOAD_START}"' in html and data.DOWNLOAD_START == "2000-01-01"
     # раньше минимума: понятная ошибка с этой датой (старый минимум 2015 больше не действует)
     assert "cannot be earlier than 2000-01-01" in text_of(get_page(start="1999-12-31"))
@@ -264,7 +264,7 @@ def matched_funds(html):
 def test_target_limit_0_to_1000_on_server_and_in_html(tmp_path, monkeypatch):
     install_pick(monkeypatch, tmp_path)
     html = appmod.app.test_client().get("/").get_data(as_text=True)
-    assert 'min="0"' in html and 'max="1000"' in html and 'step="any"' in html
+    assert 'name="goal"' in html and 'name="years"' in html and 'min="1" max="40"' in html   # новая форма: цель и срок
     for bad in ["-1", "1000.5", "1500", "abc", ""]:
         assert "Enter a number from 0 to 1000 (% per year)" in text_of(get_pick(target=bad)), bad
     for good in ["0", "1000", "12.5", "12,5"]:

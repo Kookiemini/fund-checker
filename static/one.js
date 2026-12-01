@@ -104,75 +104,81 @@ function barChart(el, opt) {
   el._redraw = () => barChart(el, opt); el.dataset.chartReady = "1";
 }
 
-// ---------- Forecast section ----------
-const FC = { data: null, selected: null, timer: null };
-const COLORS = { b95: "#7aa7ff", b75: "#a78bfa", mid: "#e8edf7", target: "#fbbf24", put: "#95a3bf" };
+// ---------- Main block: the best ways to reach the goal ----------
+const GOAL = { data: null, selected: null, timer: null, seq: 0, all: false };
+const GOAL_TOP = 8;                // сначала показываем 8 лучших вариантов, остальные по кнопке
+const COLORS = { b95: "#7aa7ff", b75: "#a78bfa", mid: "#e8edf7", target: "#4ade80", put: "#95a3bf", steady: "#fbbf24" };
+const KIND = { fund: ["FUND", "b-fund"], mix: ["MIX", "b-mix"], rule: ["RULE", "b-rule"] };
+const chanceClass = c => c >= 0.6 ? "pos" : c >= 0.4 ? "mid" : "neg";
 
-function forecastRender() {
-  const d = FC.data; if (!d || !d.items.length) return;
-  const item = d.items.find(i => i.asset === FC.selected) || d.items[0]; FC.selected = item.asset;
-  const pct = d.pct, hz = d.horizons;
-  $$(".v-amt").forEach(e => e.textContent = money(d.amount));
-  $$(".v-add").forEach(e => e.textContent = d.add > 0 ? ` + ${money(d.add)} USD a month` : "");
-  const bar = c => `<span class="chbar" style="width:${Math.round(c * 60)}px"></span>`;
-  $("#chances").innerHTML = `<tr><th>Chance to get ${pct}% a year</th>${hz.map(y => `<th>in ${y} years</th>`).join("")}</tr>` +
-    d.items.map(i => `<tr class="pick ${i.asset === item.asset ? "on" : ""}" data-asset="${i.asset}"><td><span class="tk">${i.name}</span><span class="desc">${i.label}</span></td>` +
-      i.rows.map(r => `<td class="ch">${pctText(r.chance_target)}${bar(r.chance_target)}</td>`).join("") + "</tr>").join("");
-  $$("#chances tr.pick").forEach(tr => tr.onclick = () => { FC.selected = tr.dataset.asset; forecastRender(); });
-  $("#cards").innerHTML = item.rows.map(r => `<div class="hcard"><div class="y">${item.name} · in ${r.years} years</div>
-      <div class="big">${money(r.values[50])} USD</div>
-      <div class="line">Put in <b>${money(r.put_in)} USD</b></div>
-      <div class="line">At your ${pct}%/yr <b>${money(r.target)} USD</b></div>
-      <div class="line">Bad · Good <b>${money(r.values[5])} · ${money(r.values[95])}</b></div>
-      ${d.inflation ? `<div class="line">Middle in today's money <b>≈ ${money(r.values[50] / Math.pow(1 + d.inflation.rate, r.years))} USD</b></div>` : ""}
-      <div class="line">Chance to end below what you put in <b>${pctText(r.loss_chance)}</b></div>
-      <div class="line">Chance to reach ${pct}%/yr <b>${pctText(r.chance_target)}</b></div>
-      <div class="meter"><i style="width:${Math.round(r.chance_target * 100)}%"></i></div></div>`).join("");
-  const x = Array.from({length: d.items[0].band["50"].length}, (_, i) => (i / 12).toFixed(1) + " y");
-  lineChart($("#fc-chart"), { x, fmt: v => money(v) + " $",
-    series: [{name: "5–95% of scenarios", color: COLORS.b95, band: true, lo: item.band["5"], hi: item.band["95"]},
-             {name: "25–75% of scenarios", color: COLORS.b75, band: true, lo: item.band["25"], hi: item.band["75"]},
-             {name: "Middle scenario", color: COLORS.mid, y: item.band["50"], width: 2.6},
-             {name: `At your ${pct}%/yr`, color: COLORS.target, y: item.target_path},
-             {name: "Money put in", color: COLORS.put, y: item.put_in_path, dash: "5 4"}]});
-  $("#fc-history").textContent = `${item.name}: history ${item.history.start} to ${item.history.end} (${item.history.months} months), ` +
-    `grew ${pctText(item.history.cagr, 2)} a year, worst fall from a peak ${pctText(item.history.max_drawdown, 2)}.`;
-  // the summary card shows the 5-year chance of the best match
-  const best = $("#sum-chance"); if (best) { const it = d.items.find(i => i.asset === best.dataset.asset);
-    if (it) best.textContent = pctText(it.rows.find(r => r.years === 5).chance_target); }
-  $("#fc-errors").textContent = d.errors && d.errors.length ? "Not included: " + d.errors.join("; ") : "";
-  planRefresh();
+function goalRender() {
+  const d = GOAL.data; if (!d) return;
+  const setText = (sel, t) => $$(sel).forEach(e => e.textContent = t);
+  setText(".v-goal", money(d.goal)); setText(".v-years", d.years);
+  // Your plan
+  const grow = Math.max(d.goal - d.put_in, 0), total = Math.max(d.goal, d.put_in);
+  setText("#pl-in", money(d.put_in)); setText("#pl-goal", money(d.goal));
+  setText("#pl-in2", money(d.put_in)); setText("#pl-grow", money(grow));
+  const bi = $("#pl-bar-in"), bg = $("#pl-bar-grow");
+  if (bi) { bi.style.width = (100 * Math.min(d.put_in, d.goal) / total) + "%"; bg.style.width = (100 * grow / total) + "%"; }
+  setText("#pl-pct", d.pct === null ? "> 1000%" : d.pct === 0 ? "0%" : d.pct.toFixed(1) + "%");
+  setText("#pl-pct-sub", d.pct === null ? "no steady growth gets there" : d.pct === 0 ? "your own money is already enough" : "a year, every year");
+  const best = d.options[0];
+  setText("#pl-best", best ? pctText(best.chance) : "-"); setText("#pl-best-name", best ? best.name : "");
+  setText("#pl-today", d.goal_today ? "≈ " + money(d.goal_today) : "-");
+  setText("#pl-infl", d.inflation ? `${money(d.goal)} USD in ${d.years} years, if prices rise ${pctText(d.inflation.rate, 1)} a year` : "inflation data not available");
+  setText("#goal-count", d.options.length + " options");
+  if (!d.options.length) { $("#goal-table").innerHTML = ""; $("#goal-card").innerHTML = ""; $("#goal-chart").innerHTML = ""; return; }
+  const sel = d.options.find(o => o.id === GOAL.selected) || d.options[0]; GOAL.selected = sel.id;
+  const bar = c => `<span class="minibar"><i style="width:${Math.round(c * 100)}%"></i></span>`;
+  const selIndex = d.options.indexOf(sel);
+  const shown = GOAL.all ? d.options : d.options.filter((o, i) => i < GOAL_TOP || i === selIndex);
+  $("#goal-table").innerHTML = `<tr><th>Option</th><th>Chance to reach goal</th><th>Middle result</th><th>Bad case (5%)</th><th>Worst fall in history</th><th>Fee / year</th></tr>` +
+    shown.map(o => `<tr class="pick ${o.id === sel.id ? "on" : ""}" data-id="${o.id}"><td><span class="tk">${o.name}</span><span class="kbadge ${KIND[o.kind][1]}">${KIND[o.kind][0]}</span>${o.mine ? '<span class="kbadge b-mine">YOUR FUND</span>' : ""}<span class="desc">${o.label}</span></td>
+      <td class="ch ${chanceClass(o.chance)}">${pctText(o.chance)}${bar(o.chance)}</td><td>${money(o.values["50"])}</td><td>${money(o.values["5"])}</td>
+      <td class="neg">${pctText(o.worst_fall)}</td><td>${o.fee === null ? "-" : o.fee.toFixed(2) + "%"}</td></tr>`).join("");
+  $$("#goal-table tr.pick").forEach(tr => tr.onclick = () => { GOAL.selected = tr.dataset.id; goalRender(); });
+  const more = $("#goal-more");
+  if (more) { more.hidden = d.options.length <= GOAL_TOP;
+    more.textContent = GOAL.all ? `Show only the ${GOAL_TOP} best` : `Show all ${d.options.length} options`;
+    more.onclick = () => { GOAL.all = !GOAL.all; goalRender(); }; }
+  $("#goal-card").innerHTML = `<h4>${sel.name} · in ${d.years} years</h4>
+    <div class="line">You put in <b>${money(d.put_in)} USD</b></div>
+    <div class="line">Chance to reach ${money(d.goal)} USD <b class="${chanceClass(sel.chance)}">${pctText(sel.chance)}</b></div>
+    <div class="line">Middle result <b>${money(sel.values["50"])} USD</b></div>
+    <div class="line">Bad (5%) · Good (95%) <b>${money(sel.values["5"])} · ${money(sel.values["95"])}</b></div>
+    <div class="line">Chance to end below what you put in <b>${pctText(sel.below_put_in)}</b></div>
+    <div class="line">Monthly top-up for a 50% · 75% · 90% chance <b>${money(sel.adds["50"])} · ${money(sel.adds["75"])} · ${money(sel.adds["90"])}</b></div>
+    <div class="line">History used <b>${sel.history.start} to ${sel.history.end}</b></div>`;
+  const x = sel.steps.map(m => (m / 12).toFixed(1) + " y");
+  const series = [{name: "5–95% of scenarios", color: COLORS.b95, band: true, lo: sel.band["5"], hi: sel.band["95"]},
+                  {name: "25–75% of scenarios", color: COLORS.b75, band: true, lo: sel.band["25"], hi: sel.band["75"]},
+                  {name: "Middle scenario", color: COLORS.mid, y: sel.band["50"], width: 2.6},
+                  {name: "Your goal", color: COLORS.target, y: sel.steps.map(() => d.goal), dash: "7 5"},
+                  {name: "Money put in", color: COLORS.put, y: sel.put_path, dash: "4 4"}];
+  if (d.steady_path && d.pct > 0) series.push({name: `Steady ${d.pct.toFixed(1)}% a year`, color: COLORS.steady, y: d.steady_path});
+  lineChart($("#goal-chart"), { x, fmt: v => money(v) + " $", series });
+  $("#goal-errors").textContent = d.errors && d.errors.length ? "Not included: " + d.errors.join("; ") : "";
 }
 
-// ---------- How much to add every month? ----------
-const PLAN = { timer: null, seq: 0 };
-function planRefresh() {
-  const out = $("#plan-out"), d = FC.data; if (!out || !d || !FC.selected) return;
-  clearTimeout(PLAN.timer);
-  PLAN.timer = setTimeout(() => {
-    const params = new URLSearchParams({asset: FC.selected, target: d.pct, amount: d.amount,
-                                        goal: $("#goal").value, years: $("#years").value});
-    const seq = ++PLAN.seq; out.classList.add("updating");
-    fetch("/api/plan?" + params).then(r => r.json()).then(j => {
-      if (seq !== PLAN.seq) return; out.classList.remove("updating");
-      if (j.error) { out.innerHTML = `<div class="fc-err">${j.error}</div>`; return; }
-      const a = j.adds, months = j.years * 12;
-      const cell = (k, label) => `<div class="pcard"><small>${label}</small><b>${money(a[k])} USD</b><span>a month · you put in ${money(j.amount + a[k] * months)} USD</span></div>`;
-      out.innerHTML = `<p>To have <b>${money(j.goal)} USD</b> in <b>${j.years} years</b> with <b>${j.asset}</b>, starting with ${money(j.amount)} USD:</p>
-        <div class="pcards">${cell("50", "50% chance")}${cell("75", "75% chance")}${cell("90", "90% chance")}</div>
-        <p class="note">If the money grew exactly ${d.pct}% every year you would need ${money(j.steady)} USD a month.
-          ${j.chance_without > 0 ? `Without any top-ups the chance is ${pctText(j.chance_without)}.` : ""}
-          ${j.goal_today ? `${money(j.goal)} USD in ${j.years} years is worth about ${money(j.goal_today)} USD of today's money.` : ""}</p>`;
-    }).catch(() => out.classList.remove("updating"));
-  }, 350);
+function goalParams() {
+  const v = id => ($(id) || {}).value || "";
+  const form = $("form.hero");
+  const p = new URLSearchParams({goal: v("#goal"), amount: v("#amt"), add: v("#add"), years: v("#years")});
+  if (form) { const f = new FormData(form); ["my_fund", "start", "end"].forEach(k => f.get(k) !== null && p.set(k, f.get(k))); }
+  return p;
 }
 
-// keep the CSV link in step with the amount and top-up typed at the top
-function csvLinkUpdate() {
-  const link = $("#csv-link"); if (!link) return;
-  const url = new URL(link.href, location.href);
-  url.searchParams.set("amount", $("#amt").value); url.searchParams.set("add", $("#add").value);
-  link.href = url.pathname + url.search;
+function goalRefresh() {
+  if (!GOAL.data) return;
+  const params = goalParams(), body = $("#goal-body"), seq = ++GOAL.seq;
+  const link = $("#csv-link"); if (link) link.href = "/download.csv?" + params;
+  body.classList.add("updating");
+  fetch("/api/goal?" + params).then(r => r.json()).then(j => {
+    if (seq !== GOAL.seq) return; body.classList.remove("updating");
+    if (j.error) { $("#goal-errors").textContent = j.error; return; }
+    GOAL.data = j; goalRender();
+  }).catch(() => body.classList.remove("updating"));
 }
 
 // ---------- Mix of funds ----------
@@ -203,18 +209,6 @@ function initMix() {
                                       y: j.chart.series[n], width: n === "Mix" ? 2.8 : 1.6})) });
     }).catch(() => { out.classList.remove("updating"); out.innerHTML = '<div class="error">The mix could not be calculated. Please try again.</div>'; });
   });
-}
-
-function forecastRefresh() {
-  const d = FC.data; if (!d) return;
-  const amount = $("#amt").value, add = $("#add").value;
-  const params = new URLSearchParams({target: d.pct, amount, add, assets: d.items.map(i => i.asset).join(",")});
-  $("#fc-body").classList.add("updating");
-  fetch("/api/forecast?" + params).then(r => r.json()).then(j => {
-    $("#fc-body").classList.remove("updating");
-    if (j.error) { $("#fc-errors").textContent = j.error; return; }
-    FC.data = j; forecastRender();
-  }).catch(() => $("#fc-body").classList.remove("updating"));
 }
 
 // ---------- Fund rows: open the full check inside the table ----------
@@ -278,12 +272,14 @@ let resizeTimer = null;
 window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(() => redrawIn(document), 200); });
 
 document.addEventListener("DOMContentLoaded", () => {
-  const raw = $("#fc-data");
-  if (raw) { FC.data = JSON.parse(raw.textContent); FC.selected = FC.data.items.length ? FC.data.items[0].asset : null; forecastRender(); }
-  ["#amt", "#add"].forEach(id => { const el = $(id); if (el) el.addEventListener("input", () => {
-    csvLinkUpdate(); clearTimeout(FC.timer); FC.timer = setTimeout(forecastRefresh, 450); }); });
-  ["#goal", "#years"].forEach(id => { const el = $(id); if (el) el.addEventListener("input", planRefresh); });
+  const raw = $("#goal-data");
+  if (raw) { GOAL.data = JSON.parse(raw.textContent); if (GOAL.data) goalRender(); }
+  ["#goal", "#amt", "#add", "#years"].forEach(id => { const el = $(id); if (el) el.addEventListener("input", () => {
+    clearTimeout(GOAL.timer); GOAL.timer = setTimeout(goalRefresh, 600); }); });
   initFundRows(); initRuleLab(); initTabs(); initMix();
+  const usePlan = $("#use-plan-pct");
+  if (usePlan) usePlan.addEventListener("click", ev => { ev.preventDefault(); $("#chk-pct").value = usePlan.dataset.pct;
+    const hidden = $("form.hero input[name=target]"); if (hidden) hidden.remove(); usePlan.closest("form").submit(); });
   $$("details[data-lazy]").forEach(dt => dt.addEventListener("toggle", () => {
     const box = $(".loader", dt); if (dt.open && box && !box.dataset.loaded) loadDetail(box); }));
 });

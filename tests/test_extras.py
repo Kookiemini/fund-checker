@@ -132,12 +132,12 @@ def site(tmp_path, monkeypatch):
     return appmod.app.test_client()
 
 
-PAGE = "/?target=5&amount=1000&add=50&my_fund=&start=2021-01-04&end=2024-12-31"
+PAGE = "/?goal=8000&amount=1000&add=50&years=8&my_fund=&start=2021-01-04&end=2024-12-31"
 
 
-def test_page_shows_inflation_fees_planner_mix_and_csv_link(site):
+def test_page_shows_inflation_fees_goal_mix_and_csv_link(site):
     html = site.get(PAGE).get_data(as_text=True)
-    for text in ["After inflation", "Fund fee", "How much to add every month?", "Mix funds",
+    for text in ["After inflation", "Fund fee", "Best ways to reach", "Your plan", "Mix funds",
                  "/download.csv?", "CPIAUCSL", "already inside the Adjusted Close price"]:
         assert text in html, text
     assert "US prices rose about 2.50% a year" in html
@@ -153,13 +153,36 @@ def test_page_still_works_without_inflation_data(site, monkeypatch):
     assert "After inflation:</b> not available right now" in html
 
 
-def test_api_plan(site):
-    j = site.get("/api/plan?asset=SPY&target=8&amount=1000&goal=50000&years=10").get_json()
-    assert j["years"] == 10 and j["adds"]["50"] <= j["adds"]["75"] <= j["adds"]["90"]
-    assert j["goal_today"] == pytest.approx(50_000 / (1 + CPI_YEARLY) ** 10, rel=0.01)
-    bad = site.get("/api/plan?asset=SPY&target=8&amount=1000&goal=50000&years=99")
-    assert bad.status_code == 400 and "years" in bad.get_json()["error"]
-    assert site.get("/api/plan?asset=NOPE&target=8&amount=1000&goal=5&years=3").status_code == 400
+def test_required_pct_and_steady_value_agree():
+    pct = extras.required_pct(1000, 100, 20_000, 10)
+    assert extras.steady_value(1000, 100, pct, 120) == pytest.approx(20_000, rel=1e-6)
+    assert extras.required_pct(1000, 100, 5_000, 10) == 0.0                 # своих денег уже хватает
+    assert extras.required_pct(1, 0, 1e9, 1) is None                         # не хватает даже 1000% в год
+    assert extras.steady_value(1000, 10, 0, 12) == pytest.approx(1120)
+
+
+def test_mix_monthly_is_weighted_sum_on_common_months():
+    idx = pd.period_range("2010-01", periods=6, freq="M").to_timestamp("M")
+    a = pd.Series([0.01, 0.02, -0.01, 0.0, 0.03, 0.01], index=idx)
+    b = pd.Series([0.00, 0.01, 0.01, 0.02], index=idx[2:])
+    m = extras.mix_monthly({"A": a, "B": b}, {"A": 60, "B": 40})
+    assert list(m.index) == list(idx[2:])
+    assert m.iloc[0] == pytest.approx(0.6 * -0.01 + 0.4 * 0.00)
+
+
+def test_goal_option_with_steady_returns():
+    returns = pd.Series([0.01] * 120, index=pd.period_range("2000-01", periods=120, freq="M").to_timestamp("M"))
+    final = extras.steady_value(1000, 50, (1.01 ** 12 - 1) * 100, 60)
+    yes = extras.goal_option(returns, 1000, 50, final * 0.999, 5, paths=50)
+    no = extras.goal_option(returns, 1000, 50, final * 1.001, 5, paths=50)
+    assert yes["chance"] == 1.0 and no["chance"] == 0.0
+    assert yes["values"]["50"] == pytest.approx(final) and yes["worst_fall"] == 0.0
+    assert yes["band"]["50"][0] == 1000 and yes["steps"][-1] == 60
+
+
+def test_ready_mixes_use_funds_from_the_site():
+    for m in extras.MIXES:
+        assert sum(m["weights"].values()) == 100 and all(t in appmod.MIX_CHOICES for t in m["weights"])
 
 
 def test_api_mix(site):
@@ -174,9 +197,11 @@ def test_csv_download(site):
     res = site.get(PAGE.replace("/?", "/download.csv?"))
     assert res.status_code == 200 and res.mimetype == "text/csv"
     assert "attachment" in res.headers["Content-Disposition"]
-    rows = list(csv.reader(io.StringIO(res.get_data(as_text=True).lstrip("﻿"))))
+    rows = list(csv.reader(io.StringIO(res.get_data(as_text=True).lstrip("\ufeff"))))
+    opts = next(r for r in rows if r and r[0] == "Option")
+    assert "Chance to reach goal, %" in opts and "Monthly top-up for 90% chance, USD" in opts
     head = next(r for r in rows if r and r[0] == "Fund")
     assert "After inflation, %" in head and "Fee per year, %" in head
     funds = [r[0] for r in rows[rows.index(head) + 1:]]
     assert "ARKK" in funds and len(funds) == len(data.FUNDS) - (1 if data.DEFAULT_BENCHMARK in data.FUNDS else 0)
-    assert site.get("/download.csv?target=abc").status_code == 400
+    assert site.get("/download.csv?goal=abc").status_code == 400
