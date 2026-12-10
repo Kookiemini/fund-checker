@@ -13,4 +13,5 @@ python-dotenv>=1.0
 matplotlib>=3.7
 # Тесты
 pytest>=8.0
-gunicorn>=22.0
+
+
